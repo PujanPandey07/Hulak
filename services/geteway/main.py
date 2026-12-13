@@ -1,8 +1,9 @@
 from contextlib import asynccontextmanager
 import asyncio
+from wsgiref import headers
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 
 ORDER_URL = "http://127.0.0.1:8000"  # only the gateway needs to know this
 
@@ -25,7 +26,11 @@ async def forward(request: Request, path: str) -> Response:
             request.method,                  # GET, POST, ...
             path,
             content=await request.body(),    # body, unchanged
-            headers={"content-type": "application/json"},
+            headers={
+                "content-type": "application/json",
+                # pass the client's key through; empty for GET requests
+                "idempotency-key": request.headers.get("idempotency-key", ""),
+            },
         )
     except httpx.ConnectError:               # nothing is listening
         raise HTTPException(503, "Order Service is unavailable")
@@ -37,9 +42,8 @@ async def forward(request: Request, path: str) -> Response:
 
 
 @app.post("/orders")
-# body: shows an input box in Swagger
-async def create_order(request: Request, body: dict):
-    # temporary: pretend Order is slow
+async def create_order(request: Request, body: dict, idempotency_key: str = Header()):
+    # Header() makes Swagger ask for the key
     return await forward(request, "/orders")
 
 
