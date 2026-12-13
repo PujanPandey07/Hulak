@@ -1,0 +1,15 @@
+services:
+  rabbitmq:
+    image: rabbitmq:4-management   # "management" includes the web dashboard
+    hostname: rabbitmq             # RabbitMQ files its data under this name, so keep it fixed
+    ports:
+      - "5672:5672"                # AMQP: our services send and receive here
+      - "15672:15672"              # dashboard: for us, in the browser
+    environment:
+      RABBITMQ_DEFAULT_USER: hulak       # local learning credentials only
+      RABBITMQ_DEFAULT_PASS: hulak_dev   # never hardcode these in production
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq  # data survives removing the container
+
+volumes:
+  rabbitmq_data:
