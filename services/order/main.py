@@ -15,7 +15,8 @@ load_dotenv()
 DB_URL = os.environ["ORDER_DB_URL"]
 RABBIT_URL = os.environ["RABBIT_URL"]
 PAYMENT_URL = os.getenv("PAYMENT_URL", "http://127.0.0.1:8001")
-QUEUE = "order_created"
+QUEUE = "order_created"           # Order -> Notification
+REPLY_QUEUE = "notification_sent"  # Notification -> Order
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -69,8 +70,25 @@ async def settle(order_id: int, status: str) -> dict:
     return await find_order(order_id)
 
 
+async def on_notification_sent(message: aio_pika.abc.AbstractIncomingMessage):
+    """Notification reports that an email went out."""
+    try:
+        data = json.loads(message.body)
+        # safe to run twice: setting 'sent' again changes nothing
+        await app.state.db.execute(
+            "UPDATE orders SET notification = 'sent' WHERE id = $1",
+            data["order_id"],
+        )
+        await message.ack()  # only after it is saved
+        print(f"Order {data['order_id']} notification sent")
+    except Exception as exc:
+        print(f"Could not record notification: {exc!r}")
+        await asyncio.sleep(2)             # avoid a tight retry loop
+        await message.nack(requeue=True)   # give it back to try again
+
+
 async def relay_outbox():
-    """Background job: connect to RabbitMQ and publish unsent messages."""
+    """Background job: connect to RabbitMQ, listen for replies, publish the outbox."""
     connection = None
     channel = None
     try:
@@ -81,6 +99,9 @@ async def relay_outbox():
                     connection = await aio_pika.connect_robust(RABBIT_URL)
                     new_channel = await connection.channel()
                     await new_channel.declare_queue(QUEUE, durable=True)
+                    replies = await new_channel.declare_queue(REPLY_QUEUE, durable=True)
+                    # runs per reply
+                    await replies.consume(on_notification_sent)
                     channel = new_channel
                     print("Relay connected to RabbitMQ")
 
@@ -94,13 +115,15 @@ async def relay_outbox():
                             delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
                         ),
                         routing_key=QUEUE,
-                        timeout=5,  # don't hang if RabbitMQ is away
+                        timeout=5,
                     )
                     await app.state.db.execute(
                         "UPDATE outbox SET sent = TRUE WHERE id = $1", row["id"]
                     )
+                    # only move pending -> queued: the reply may already say 'sent'
                     await app.state.db.execute(
-                        "UPDATE orders SET notification = 'queued' WHERE id = $1",
+                        "UPDATE orders SET notification = 'queued' "
+                        "WHERE id = $1 AND notification = 'pending'",
                         row["order_id"],
                     )
                     print(f"Published order {row['order_id']}")
