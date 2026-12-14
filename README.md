@@ -15,6 +15,8 @@ flowchart TB
     payment --> paymentdb[("Payment DB")]
     order -->|publishes| mq[["RabbitMQ<br/>queue: order_created"]]
     mq -->|delivers| notify["Notification Worker"]
+    notify -->|publishes notification_sent| mq
+    mq -->|delivers the reply| order
 ```
 
 | Part                 | Job                                                                     | Reachable from your machine        |
@@ -48,19 +50,22 @@ sequenceDiagram
     Note over O,Q: every 2s the relay publishes unsent outbox rows
     O->>Q: order_created
     Q->>N: deliver
-    N->>Q: ACK after the work is done
+    N->>Q: notification_sent
+    N->>Q: ACK order_created
+    Q->>O: deliver notification_sent
+    O->>O: mark notification as sent
 ```
 
 ### Order status
 
-| Status                  | Meaning                                                       |
-| ----------------------- | ------------------------------------------------------------- |
-| `paid`                  | Payment confirmed. A notification is `pending`, then `queued` |
-| `declined`              | Payment clearly said no                                       |
-| `payment_pending`       | Result unknown. A background job asks Payment every 10s       |
-| `payment_not_attempted` | Order could not connect to Payment                            |
+| Status                  | Meaning                                                                   |
+| ----------------------- | ------------------------------------------------------------------------- |
+| `paid`                  | Payment confirmed. The notification goes `pending`, `queued`, then `sent` |
+| `declined`              | Payment clearly said no                                                   |
+| `payment_pending`       | Result unknown. A background job asks Payment every 10s                   |
+| `payment_not_attempted` | Order could not connect to Payment                                        |
 
-`queued` means RabbitMQ has the message, not that the email was sent.
+`queued` means RabbitMQ has the message. `sent` means the Notification Worker has reported back.
 
 ## Running it
 
@@ -113,27 +118,18 @@ Open http://localhost:8080/docs and send `POST /orders` with a new `idempotency-
 
 ## Failure tests
 
-### Tried while building
+| Test                                                | Result                                                            |
+| --------------------------------------------------- | ----------------------------------------------------------------- |
+| Kill the worker before it ACKs                      | Message was delivered again                                       |
+| Make Order slower than the gateway's timeout        | Client got 504, but the order existed                             |
+| Retry with the same idempotency key                 | Same order returned, no duplicate                                 |
+| Accept an order while RabbitMQ is stopped           | Order saved, message published after RabbitMQ returned            |
+| Stop `payment`, place an order, start it again      | `payment_pending` at first, then `paid` and notification `queued` |
+| Stop `order`, send a request, start it again        | Gateway said Order was unavailable, and no order was created      |
+| Stop `payment-db`, place an order, start it again   | `payment_pending` at first, then `paid` and notification `queued` |
+| Stop `notification`, place an order, start it again | Order succeeded and stayed `queued`, then turned `sent`           |
 
-| Test                                         | Result                                                 |
-| -------------------------------------------- | ------------------------------------------------------ |
-| Kill the worker before it ACKs               | Message was delivered again                            |
-| Make Order slower than the gateway's timeout | Client got 504, but the order existed                  |
-| Retry with the same idempotency key          | Same order returned, no duplicate                      |
-| Accept an order while RabbitMQ is stopped    | Order saved, message published after RabbitMQ returned |
-
-### Still to run against the full Docker setup
-
-These are predictions from the code, not results.
-
-| Stop this      | Expected                                               |
-| -------------- | ------------------------------------------------------ |
-| `notification` | Order succeeds, message waits in the queue             |
-| `payment`      | `payment_not_attempted`, and it stays that way         |
-| `order`        | Gateway returns 503                                    |
-| `payment-db`   | `payment_pending`, resolved after the database returns |
-
-Use `docker compose stop <name>`, then `docker compose start <name>`.
+To repeat the Docker tests, use `docker compose stop <name>`, then `docker compose start <name>`.
 
 ## Known limitations
 
