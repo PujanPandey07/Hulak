@@ -14,7 +14,7 @@ load_dotenv()
 
 DB_URL = os.environ["ORDER_DB_URL"]
 RABBIT_URL = os.environ["RABBIT_URL"]
-PAYMENT_URL = "http://127.0.0.1:8003"
+PAYMENT_URL = os.getenv("PAYMENT_URL", "http://127.0.0.1:8001")
 QUEUE = "order_created"
 
 SCHEMA = """

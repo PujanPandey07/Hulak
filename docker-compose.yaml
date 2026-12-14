@@ -1,4 +1,38 @@
 services:
+  gateway: # the only app service open to you
+    build: ./services/geteway
+    ports:
+      - "8080:8080"
+    environment:
+      ORDER_URL: http://order:8000
+
+  order: # no ports: internal only
+    build: ./services/order
+    environment:
+      ORDER_DB_URL: postgresql://order_user:${ORDER_DB_PASSWORD}@order-db:5432/orders
+      RABBIT_URL: amqp://${RABBIT_USER}:${RABBIT_PASSWORD}@rabbitmq:5672/
+      PAYMENT_URL: http://payment:8002
+    depends_on:
+      order-db:
+        condition: service_healthy # wait for the DB; RabbitMQ isn't required
+
+  payment:
+    build: ./services/payment
+    environment:
+      PAYMENT_DB_URL: postgresql://payment_user:${PAYMENT_DB_PASSWORD}@payment-db:5432/payments
+    depends_on:
+      payment-db:
+        condition: service_healthy
+
+  notification:
+    build: ./services/notification
+    environment:
+      RABBIT_URL: amqp://${RABBIT_USER}:${RABBIT_PASSWORD}@rabbitmq:5672/
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure # try again if it crashes
+
   rabbitmq:
     image: rabbitmq:4-management
     hostname: rabbitmq
@@ -6,32 +40,45 @@ services:
       - "5672:5672"
       - "15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: hulak
-      RABBITMQ_DEFAULT_PASS: hulak_dev
+      RABBITMQ_DEFAULT_USER: ${RABBIT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
 
-  order-db: # only Order Service uses this
+  order-db:
     image: postgres:17
     environment:
       POSTGRES_DB: orders
       POSTGRES_USER: order_user
-      POSTGRES_PASSWORD: order_dev # local learning only
+      POSTGRES_PASSWORD: ${ORDER_DB_PASSWORD}
     ports:
-      - "5440:5432" # host 5440 avoids your other Postgres containers
+      - "5440:5432"
     volumes:
       - order_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U order_user -d orders"]
+      interval: 5s
+      retries: 10
 
-  payment-db: # only Payment Service uses this
+  payment-db:
     image: postgres:17
     environment:
       POSTGRES_DB: payments
       POSTGRES_USER: payment_user
-      POSTGRES_PASSWORD: payment_dev
+      POSTGRES_PASSWORD: ${PAYMENT_DB_PASSWORD}
     ports:
       - "5441:5432"
     volumes:
       - payment_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U payment_user -d payments"]
+      interval: 5s
+      retries: 10
 
 volumes:
   rabbitmq_data:
