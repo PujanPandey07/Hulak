@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-load_dotenv()  # read .env from the project root
+load_dotenv()
 
 DB_URL = os.environ["ORDER_DB_URL"]
 RABBIT_URL = os.environ["RABBIT_URL"]
@@ -26,7 +26,14 @@ CREATE TABLE IF NOT EXISTS orders (
     amount          INT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'payment_pending',
     notification    TEXT
-)
+);
+-- messages waiting to be published
+CREATE TABLE IF NOT EXISTS outbox (
+    id       SERIAL PRIMARY KEY,
+    order_id INT NOT NULL REFERENCES orders(id),
+    payload  TEXT NOT NULL,
+    sent     BOOLEAN NOT NULL DEFAULT FALSE
+);
 """
 
 
@@ -44,32 +51,68 @@ async def find_order(order_id: int) -> dict:
 
 
 async def settle(order_id: int, status: str) -> dict:
-    """Record the payment result once, and confirm the order if it was paid."""
-    row = await app.state.db.fetchrow(
-        "UPDATE orders SET status = $2 "
-        "WHERE id = $1 AND status = 'payment_pending' RETURNING *",
-        order_id, status,
-    )
-    if row is None:  # already settled
-        return await find_order(order_id)
+    """Save the payment result and, if paid, the message to send, together."""
+    notification = "pending" if status == "paid" else None
 
-    if status == "paid":
-        await app.state.channel.default_exchange.publish(
-            aio_pika.Message(
-                body=json.dumps(to_dict(row)).encode(),
-                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            ),
-            routing_key=QUEUE,
-        )
-        row = await app.state.db.fetchrow(
-            "UPDATE orders SET notification = 'queued' WHERE id = $1 RETURNING *",
-            order_id,
-        )
-    return to_dict(row)
+    async with app.state.db.acquire() as conn:
+        async with conn.transaction():  # both writes happen, or neither
+            row = await conn.fetchrow(
+                "UPDATE orders SET status = $2, notification = $3 "
+                "WHERE id = $1 AND status = 'payment_pending' RETURNING *",
+                order_id, status, notification,
+            )
+            if row is not None and status == "paid":
+                await conn.execute(
+                    "INSERT INTO outbox (order_id, payload) VALUES ($1, $2)",
+                    order_id, json.dumps(to_dict(row)),
+                )
+    return await find_order(order_id)
+
+
+async def relay_outbox():
+    """Background job: connect to RabbitMQ and publish unsent messages."""
+    connection = None
+    channel = None
+    try:
+        while True:
+            await asyncio.sleep(2)
+            try:
+                if channel is None:  # not connected yet: try now
+                    connection = await aio_pika.connect_robust(RABBIT_URL)
+                    new_channel = await connection.channel()
+                    await new_channel.declare_queue(QUEUE, durable=True)
+                    channel = new_channel
+                    print("Relay connected to RabbitMQ")
+
+                rows = await app.state.db.fetch(
+                    "SELECT * FROM outbox WHERE NOT sent ORDER BY id"
+                )
+                for row in rows:
+                    await channel.default_exchange.publish(
+                        aio_pika.Message(
+                            body=row["payload"].encode(),
+                            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                        ),
+                        routing_key=QUEUE,
+                        timeout=5,  # don't hang if RabbitMQ is away
+                    )
+                    await app.state.db.execute(
+                        "UPDATE outbox SET sent = TRUE WHERE id = $1", row["id"]
+                    )
+                    await app.state.db.execute(
+                        "UPDATE orders SET notification = 'queued' WHERE id = $1",
+                        row["order_id"],
+                    )
+                    print(f"Published order {row['order_id']}")
+            except Exception as exc:  # rows stay unsent, retried next round
+                print(f"Relay will retry: {exc!r}")
+    finally:  # runs on shutdown
+        if connection is not None:
+            await connection.close()
 
 
 async def check_pending_payments():
-    """Background job: every 10s, resolve orders with an unknown payment."""
+    """Background job: resolve orders with an unknown payment."""
     while True:
         await asyncio.sleep(10)
         try:
@@ -77,13 +120,13 @@ async def check_pending_payments():
                 "SELECT id, amount FROM orders WHERE status = 'payment_pending'"
             )
         except Exception as exc:
-            print(f"Could not read pending orders: {exc}")
+            print(f"Could not read pending orders: {exc!r}")
             continue
 
         for row in rows:
-            try:  # per order, so one failure doesn't block the others
+            try:
                 reply = await app.state.payment.get(f"/payments/{row['id']}")
-                if reply.status_code == 404:  # Payment has no record: send it again
+                if reply.status_code == 404:  # no record: safe to send again
                     reply = await app.state.payment.post(
                         "/payments",
                         json={"order_id": row["id"], "amount": row["amount"]},
@@ -91,23 +134,25 @@ async def check_pending_payments():
                 reply.raise_for_status()
                 await settle(row["id"], reply.json()["status"])
                 print(f"Order {row['id']} resolved")
-            except Exception as exc:  # stays pending, retried next round
+            except Exception as exc:
                 print(f"Order {row['id']} still pending: {exc!r}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db = await asyncpg.create_pool(DB_URL)
+    app.state.db = await asyncpg.create_pool(DB_URL)  # only the DB is required
     await app.state.db.execute(SCHEMA)
-    connection = await aio_pika.connect_robust(RABBIT_URL)
-    app.state.channel = await connection.channel()
-    await app.state.channel.declare_queue(QUEUE, durable=True)
     async with httpx.AsyncClient(base_url=PAYMENT_URL, timeout=3) as client:
         app.state.payment = client
-        checker = asyncio.create_task(check_pending_payments())
+        jobs = [
+            asyncio.create_task(check_pending_payments()),
+            asyncio.create_task(relay_outbox()),
+        ]
         yield
-        checker.cancel()
-    await connection.close()
+        for job in jobs:
+            job.cancel()
+        # let them clean up
+        await asyncio.gather(*jobs, return_exceptions=True)
     await app.state.db.close()
 
 
