@@ -1,15 +1,39 @@
 services:
   rabbitmq:
-    image: rabbitmq:4-management   # "management" includes the web dashboard
-    hostname: rabbitmq             # RabbitMQ files its data under this name, so keep it fixed
+    image: rabbitmq:4-management
+    hostname: rabbitmq
     ports:
-      - "5672:5672"                # AMQP: our services send and receive here
-      - "15672:15672"              # dashboard: for us, in the browser
+      - "5672:5672"
+      - "15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: hulak       # local learning credentials only
-      RABBITMQ_DEFAULT_PASS: hulak_dev   # never hardcode these in production
+      RABBITMQ_DEFAULT_USER: hulak
+      RABBITMQ_DEFAULT_PASS: hulak_dev
     volumes:
-      - rabbitmq_data:/var/lib/rabbitmq  # data survives removing the container
+      - rabbitmq_data:/var/lib/rabbitmq
+
+  order-db: # only Order Service uses this
+    image: postgres:17
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_USER: order_user
+      POSTGRES_PASSWORD: order_dev # local learning only
+    ports:
+      - "5440:5432" # host 5440 avoids your other Postgres containers
+    volumes:
+      - order_data:/var/lib/postgresql/data
+
+  payment-db: # only Payment Service uses this
+    image: postgres:17
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: payment_user
+      POSTGRES_PASSWORD: payment_dev
+    ports:
+      - "5441:5432"
+    volumes:
+      - payment_data:/var/lib/postgresql/data
 
 volumes:
   rabbitmq_data:
+  order_data:
+  payment_data:

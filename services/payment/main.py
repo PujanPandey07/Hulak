@@ -1,11 +1,31 @@
 import asyncio
+from contextlib import asynccontextmanager
 
+import asyncpg
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Payment Service")
+# Payment's own database: Order never connects here
+DB_URL = "postgresql://payment_user:payment_dev@localhost:5441/payments"
 
-payments = {}  # order_id -> payment; order_id doubles as the idempotency key
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS payments (
+    order_id INT PRIMARY KEY,   -- one payment per order
+    amount   INT NOT NULL,
+    status   TEXT NOT NULL
+)
+"""
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.db = await asyncpg.create_pool(DB_URL)
+    await app.state.db.execute(SCHEMA)  # create the table if missing
+    yield
+    await app.state.db.close()
+
+
+app = FastAPI(title="Payment Service", lifespan=lifespan)
 
 
 class PaymentIn(BaseModel):
@@ -13,22 +33,34 @@ class PaymentIn(BaseModel):
     amount: int = Field(gt=0)
 
 
+async def find_payment(order_id: int) -> dict:
+    row = await app.state.db.fetchrow(
+        "SELECT * FROM payments WHERE order_id = $1", order_id
+    )
+    if row is None:
+        raise HTTPException(404, "No payment for this order")
+    return dict(row)
+
+
 @app.post("/payments")
 async def pay(data: PaymentIn):
-    if data.order_id in payments:      # retry: never charge twice
-        return payments[data.order_id]
-
     # fake rule: more than 1000 is declined
     status = "declined" if data.amount > 1000 else "paid"
-    payments[data.order_id] = {**data.model_dump(), "status": status}
 
-    if data.amount == 999:             # test switch: charged, but reply is slow
+    # insert only if this order has no payment yet
+    row = await app.state.db.fetchrow(
+        "INSERT INTO payments (order_id, amount, status) VALUES ($1, $2, $3) "
+        "ON CONFLICT (order_id) DO NOTHING RETURNING *",
+        data.order_id, data.amount, status,
+    )
+    if row is None:  # retry: return the saved result, never charge twice
+        return await find_payment(data.order_id)
+
+    if data.amount == 999:  # test switch: saved, but the reply is slow
         await asyncio.sleep(10)
-    return payments[data.order_id]
+    return dict(row)
 
 
-@app.get("/payments/{order_id}")       # "what happened to this order?"
-def get_payment(order_id: int):
-    if order_id not in payments:
-        raise HTTPException(404, "No payment for this order")
-    return payments[order_id]
+@app.get("/payments/{order_id}")
+async def get_payment(order_id: int):
+    return await find_payment(order_id)
