@@ -2,12 +2,14 @@ import asyncio
 import json
 
 import aio_pika
+import os
+from dotenv import load_dotenv
 
-RABBIT_URL = "amqp://hulak:hulak_dev@localhost:5672/"
+load_dotenv()
 
 
 async def main():
-    connection = await aio_pika.connect_robust(RABBIT_URL)
+    connection = await aio_pika.connect_robust(os.environ.get("RABBIT_URL"))
     async with connection:
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=1)  # one message at a time

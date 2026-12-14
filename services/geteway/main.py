@@ -4,6 +4,10 @@ from wsgiref import headers
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 ORDER_URL = "http://127.0.0.1:8000"  # only the gateway needs to know this
 

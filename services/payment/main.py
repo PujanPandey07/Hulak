@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+import os
+from dotenv import load_dotenv
 
-# Payment's own database: Order never connects here
-DB_URL = "postgresql://payment_user:payment_dev@localhost:5441/payments"
+load_dotenv()
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS payments (
@@ -19,7 +21,7 @@ CREATE TABLE IF NOT EXISTS payments (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db = await asyncpg.create_pool(DB_URL)
+    app.state.db = await asyncpg.create_pool(os.environ.get("PAYMENT_DB_URL"))
     await app.state.db.execute(SCHEMA)  # create the table if missing
     yield
     await app.state.db.close()

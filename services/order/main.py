@@ -1,19 +1,22 @@
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 
 import aio_pika
 import asyncpg
 import httpx
+from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-DB_URL = "postgresql://order_user:order_dev@localhost:5440/orders"
-RABBIT_URL = "amqp://hulak:hulak_dev@localhost:5672/"
-PAYMENT_URL = "http://127.0.0.1:8001"
+load_dotenv()  # read .env from the project root
+
+DB_URL = os.environ["ORDER_DB_URL"]
+RABBIT_URL = os.environ["RABBIT_URL"]
+PAYMENT_URL = "http://127.0.0.1:8003"
 QUEUE = "order_created"
 
-# created at startup if missing (real projects use migrations, e.g. Alembic)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
     id              SERIAL PRIMARY KEY,
@@ -29,7 +32,7 @@ CREATE TABLE IF NOT EXISTS orders (
 
 def to_dict(row) -> dict:
     order = dict(row)
-    order.pop("idempotency_key")  # internal detail, don't send it back
+    order.pop("idempotency_key")  # internal detail
     return order
 
 
@@ -42,13 +45,12 @@ async def find_order(order_id: int) -> dict:
 
 async def settle(order_id: int, status: str) -> dict:
     """Record the payment result once, and confirm the order if it was paid."""
-    # only a pending order can change, so the request and the checker can't both win
     row = await app.state.db.fetchrow(
         "UPDATE orders SET status = $2 "
         "WHERE id = $1 AND status = 'payment_pending' RETURNING *",
         order_id, status,
     )
-    if row is None:  # already settled by someone else
+    if row is None:  # already settled
         return await find_order(order_id)
 
     if status == "paid":
@@ -67,25 +69,35 @@ async def settle(order_id: int, status: str) -> dict:
 
 
 async def check_pending_payments():
-    """Background job: every 10s, ask Payment about unresolved orders."""
+    """Background job: every 10s, resolve orders with an unknown payment."""
     while True:
         await asyncio.sleep(10)
         try:
             rows = await app.state.db.fetch(
-                "SELECT id FROM orders WHERE status = 'payment_pending'"
+                "SELECT id, amount FROM orders WHERE status = 'payment_pending'"
             )
-            for row in rows:
+        except Exception as exc:
+            print(f"Could not read pending orders: {exc}")
+            continue
+
+        for row in rows:
+            try:  # per order, so one failure doesn't block the others
                 reply = await app.state.payment.get(f"/payments/{row['id']}")
-                if reply.status_code == 200:
-                    await settle(row["id"], reply.json()["status"])
-                    print(f"Order {row['id']} resolved")
-        except Exception as exc:  # one failure must not kill the job
-            print(f"Pending check failed: {exc}")
+                if reply.status_code == 404:  # Payment has no record: send it again
+                    reply = await app.state.payment.post(
+                        "/payments",
+                        json={"order_id": row["id"], "amount": row["amount"]},
+                    )
+                reply.raise_for_status()
+                await settle(row["id"], reply.json()["status"])
+                print(f"Order {row['id']} resolved")
+            except Exception as exc:  # stays pending, retried next round
+                print(f"Order {row['id']} still pending: {exc!r}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.db = await asyncpg.create_pool(DB_URL)  # reusable DB connections
+    app.state.db = await asyncpg.create_pool(DB_URL)
     await app.state.db.execute(SCHEMA)
     connection = await aio_pika.connect_robust(RABBIT_URL)
     app.state.channel = await connection.channel()
@@ -110,14 +122,13 @@ class OrderIn(BaseModel):
 
 @app.post("/orders", status_code=201)
 async def create_order(data: OrderIn, idempotency_key: str = Header()):
-    # insert, unless this key already exists
     row = await app.state.db.fetchrow(
         "INSERT INTO orders (idempotency_key, item, quantity, amount) "
         "VALUES ($1, $2, $3, $4) "
         "ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
         idempotency_key, data.item, data.quantity, data.amount,
     )
-    if row is None:  # a retry: return the existing order
+    if row is None:  # a retry
         existing = await app.state.db.fetchrow(
             "SELECT * FROM orders WHERE idempotency_key = $1", idempotency_key
         )
